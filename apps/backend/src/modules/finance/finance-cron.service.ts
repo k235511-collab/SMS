@@ -3,6 +3,8 @@ import { Cron, CronExpression } from '@nestjs/schedule'
 import { PrismaService } from '../../prisma/prisma.service'
 import { DiscountType, FeeFrequency } from '@prisma/client'
 import { WhatsappService } from '../communications/whatsapp.service'
+import { requestContext } from '../../common/context'
+import { evaluateSchoolAccess } from '../../common/policies/school-access.policy'
 
 @Injectable()
 export class FinanceCronService {
@@ -94,24 +96,44 @@ export class FinanceCronService {
     const now = new Date()
     now.setHours(0, 0, 0, 0)
 
-    const result = await this.prisma.invoice.updateMany({
-      where: {
-        status: { in: ['UNPAID', 'PARTIAL'] },
-        dueDate: { lt: now },
-      },
-      data: { status: 'OVERDUE' },
-    })
-
-    if (result.count > 0) {
-      this.logger.log(`Marked ${result.count} invoices as OVERDUE`)
-    }
-
     const schools = await this.prisma.school.findMany({
       where: { isActive: true },
-      select: { id: true },
+      select: { id: true, name: true, isActive: true, subscriptionExpiresAt: true },
     })
+
+    let marked = 0
     for (const school of schools) {
-      await this.whatsappService.processFeeDefaulterTriggers(school.id)
+      // Crons have no request, so tenant-scoped Prisma calls need the school's context
+      // (without it the tenant-isolation extension blocks writes and hides all rows).
+      await requestContext.run(
+        {
+          schoolId: school.id,
+          userId: null,
+          campusId: null,
+          role: null,
+          isPlatformAdmin: false,
+          teacherId: null,
+        },
+        async () => {
+          try {
+            const result = await this.prisma.invoice.updateMany({
+              where: { status: { in: ['UNPAID', 'PARTIAL'] }, dueDate: { lt: now } },
+              data: { status: 'OVERDUE' },
+            })
+            marked += result.count
+
+            // Expired or suspended schools don't get automatic fee reminders.
+            if (!evaluateSchoolAccess({ schoolId: school.id, ...school }).allowed) return
+            await this.whatsappService.processFeeDefaulterTriggers(school.id)
+          } catch (error) {
+            this.logger.error(`Overdue/fee-reminder run failed for school ${school.id}: ${(error as Error)?.message}`)
+          }
+        },
+      )
+    }
+
+    if (marked > 0) {
+      this.logger.log(`Marked ${marked} invoices as OVERDUE`)
     }
   }
 

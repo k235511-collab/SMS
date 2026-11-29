@@ -1067,6 +1067,13 @@ model WhatsAppCampusConfig {
   messagesSentThisMonth Int             @default(0)
   conversationsThisMonth Int            @default(0)
   lastResetDate     DateTime?           @db.Date
+  /// QR gateway session state, mirrored from the gateway (session id = campusId).
+  /// One of STARTING | QR_PENDING | CONNECTED | DISCONNECTED | LOGGED_OUT.
+  gatewayStatus      String?
+  gatewayPhoneNumber String?
+  gatewayPushName    String?
+  gatewayConnectedAt DateTime?
+  gatewayLastReason  String?
   createdAt         DateTime            @default(now())
   updatedAt         DateTime            @updatedAt
   school            School              @relation(fields: [schoolId], references: [id], onDelete: Cascade)
@@ -1075,6 +1082,16 @@ model WhatsAppCampusConfig {
   @@index([schoolId])
   @@index([isActive])
   @@map("whatsapp_campus_configs")
+}
+
+/// Position in the WhatsApp gateway's event stream (GET /v1/events?after=),
+/// so delivery updates missed while SMS was down are caught up later.
+model WhatsAppGatewayCursor {
+  id           String   @id @default("default")
+  lastEventSeq BigInt   @default(0)
+  updatedAt    DateTime @updatedAt
+
+  @@map("whatsapp_gateway_cursor")
 }
 
 model WhatsAppTriggerRule {
@@ -1384,6 +1401,8 @@ enum MessageStatus {
 enum WhatsAppProviderMode {
   CENTRAL_WABA
   OWN_WABA
+  /// School's own WhatsApp linked by QR scan through the WhatsApp gateway service
+  QR_GATEWAY
 }
 
 enum WhatsAppTriggerType {

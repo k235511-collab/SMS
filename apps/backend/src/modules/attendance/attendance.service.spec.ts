@@ -10,7 +10,7 @@ describe('AttendanceService', () => {
   let prisma: {
     section: { findFirst: jest.Mock; findMany: jest.Mock }
     student: { findMany: jest.Mock; findFirst: jest.Mock }
-    attendance: { findMany: jest.Mock; count: jest.Mock }
+    attendance: { findMany: jest.Mock; count: jest.Mock; upsert: jest.Mock; deleteMany: jest.Mock }
     $transaction: jest.Mock
   }
   let teacherScopeService: {
@@ -25,7 +25,7 @@ describe('AttendanceService', () => {
     prisma = {
       section: { findFirst: jest.fn(), findMany: jest.fn() },
       student: { findMany: jest.fn(), findFirst: jest.fn() },
-      attendance: { findMany: jest.fn(), count: jest.fn() },
+      attendance: { findMany: jest.fn(), count: jest.fn(), upsert: jest.fn(), deleteMany: jest.fn() },
       $transaction: jest.fn(),
     }
 
@@ -103,5 +103,25 @@ describe('AttendanceService', () => {
     await expect(
       service.findByStudent('student-1', 'school-1', undefined, undefined, 'teacher-1'),
     ).rejects.toThrow(ForbiddenException)
+  })
+
+  it('still saves attendance when the WhatsApp absent alerts fail', async () => {
+    prisma.$transaction.mockResolvedValue([{ id: 'attendance-1' }])
+    whatsappService.processAbsentTriggers.mockRejectedValue(new Error('WhatsApp is not connected'))
+
+    const result = await service.markAttendance(
+      'school-1',
+      { date: '2026-11-29', records: [{ studentId: 'student-1', status: 'ABSENT' }] } as any,
+      null,
+      'campus-1',
+    )
+
+    expect(result).toEqual({ marked: 1, date: '2026-11-29' })
+    expect(whatsappService.processAbsentTriggers).toHaveBeenCalledWith(
+      'school-1',
+      'campus-1',
+      [{ studentId: 'student-1', status: 'ABSENT' }],
+      '2026-11-29',
+    )
   })
 })

@@ -65,7 +65,8 @@ async function bootstrap() {
         const app = await NestFactory.create(
             AppModule,
             new ExpressAdapter(expressApp),
-            { logger: ['error', 'warn', 'log'] }
+            // rawBody: needed to verify WhatsApp gateway webhook signatures.
+            { logger: ['error', 'warn', 'log'], rawBody: true }
         );
         const configService = app.get(ConfigService);
         const dbValidation = validateDatabaseUrlsForServerless(

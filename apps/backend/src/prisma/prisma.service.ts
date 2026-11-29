@@ -90,6 +90,9 @@ export class PrismaService implements OnModuleInit, OnModuleDestroy {
   get transportAssignment() { return this.client.transportAssignment }
   get calendarEvent() { return this.client.calendarEvent }
   get communicationLog() { return this.client.communicationLog }
+  get whatsAppCampusConfig() { return this.client.whatsAppCampusConfig }
+  get whatsAppTriggerRule() { return this.client.whatsAppTriggerRule }
+  get whatsAppGatewayCursor() { return this.client.whatsAppGatewayCursor }
   get resource() { return this.client.resource }
   get reportCardTemplate() { return this.client.reportCardTemplate }
   get featureFlag() { return this.client.featureFlag }

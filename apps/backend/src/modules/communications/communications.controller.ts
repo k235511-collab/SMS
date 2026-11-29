@@ -7,6 +7,7 @@ import { TenantId, RequirePermission, CampusId } from '../../common/decorators'
 import { TenantGuard } from '../../common/guards'
 import { Permission } from '../../common/constants'
 import { PrismaService } from '../../prisma/prisma.service'
+import { WhatsAppGatewayEventsService } from './whatsapp-gateway-events.service'
 
 @ApiTags('Communications')
 @ApiBearerAuth()
@@ -18,6 +19,7 @@ export class CommunicationsController {
     private readonly emailService: EmailService,
     private readonly whatsappService: WhatsappService,
     private readonly prisma: PrismaService,
+    private readonly gatewayEvents: WhatsAppGatewayEventsService,
   ) {}
 
   @Post('sms')
@@ -49,7 +51,44 @@ export class CommunicationsController {
   @ApiOperation({ summary: 'Get WhatsApp config for selected campus' })
   @RequirePermission(Permission.READ_COMMUNICATION)
   getWhatsappConfig(@TenantId() schoolId: string, @CampusId() campusId?: string) {
-    return this.whatsappService.getCampusConfig(schoolId, campusId)
+    return this.whatsappService.getCampusConfigForClient(schoolId, campusId)
+  }
+
+  @Get('whatsapp/connection')
+  @ApiOperation({ summary: 'WhatsApp QR link status for selected campus (includes the QR while linking)' })
+  @RequirePermission(Permission.READ_COMMUNICATION)
+  getWhatsappConnection(@TenantId() schoolId: string, @CampusId() campusId: string | undefined) {
+    if (!campusId) throw new BadRequestException('Campus is required')
+    return this.whatsappService.getConnection(schoolId, campusId)
+  }
+
+  @Post('whatsapp/connect')
+  @ApiOperation({ summary: 'Start linking the campus WhatsApp by QR scan' })
+  @RequirePermission(Permission.CREATE_COMMUNICATION)
+  connectWhatsapp(@TenantId() schoolId: string, @CampusId() campusId: string | undefined) {
+    if (!campusId) throw new BadRequestException('Campus is required')
+    return this.whatsappService.connectCampus(schoolId, campusId)
+  }
+
+  @Post('whatsapp/disconnect')
+  @ApiOperation({ summary: 'Unlink the campus WhatsApp' })
+  @RequirePermission(Permission.CREATE_COMMUNICATION)
+  disconnectWhatsapp(@TenantId() schoolId: string, @CampusId() campusId: string | undefined) {
+    if (!campusId) throw new BadRequestException('Campus is required')
+    return this.whatsappService.disconnectCampus(schoolId, campusId)
+  }
+
+  @Post('whatsapp/test')
+  @ApiOperation({ summary: 'Send a test WhatsApp message from the linked campus number' })
+  @RequirePermission(Permission.CREATE_COMMUNICATION)
+  sendWhatsappTest(
+    @TenantId() schoolId: string,
+    @CampusId() campusId: string | undefined,
+    @Body() dto: { to: string },
+  ) {
+    if (!campusId) throw new BadRequestException('Campus is required')
+    if (!dto?.to?.trim()) throw new BadRequestException('Enter a number to send the test message to')
+    return this.whatsappService.sendTestMessage(schoolId, campusId, dto.to)
   }
 
   @Post('whatsapp/config')
@@ -189,6 +228,9 @@ export class CommunicationsController {
     @Query('pageSize') pageSize?: string,
     @CampusId() campusId?: string,
   ) {
+    // Pick up delivery updates the webhook may have missed (throttled, never throws).
+    if (!channel || channel === 'WHATSAPP') await this.gatewayEvents.syncEvents()
+
     const where: any = { schoolId }
     if (channel) where.channel = channel
     if (campusId) where.campusId = campusId
