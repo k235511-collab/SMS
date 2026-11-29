@@ -40,7 +40,35 @@ export interface RecipientCandidate {
   maxOverdueDays?: number
 }
 
+export type WhatsAppConnectionStatus =
+  | 'NOT_CONNECTED'
+  | 'STARTING'
+  | 'QR_PENDING'
+  | 'CONNECTED'
+  | 'DISCONNECTED'
+  | 'LOGGED_OUT'
+
+/** A campus's WhatsApp link through the QR gateway (GET /communications/whatsapp/connection). */
+export interface WhatsAppConnection {
+  available: boolean
+  mode: 'QR_GATEWAY' | 'META'
+  status: WhatsAppConnectionStatus
+  phoneNumber: string | null
+  pushName: string | null
+  connectedAt: string | null
+  lastReason: string | null
+  messagesToday: number | null
+  qr: string | null
+  qrExpiresAt: string | null
+  gatewayReachable: boolean
+}
+
 export const communicationsService = {
+  getWhatsAppConnection: () => api.get<WhatsAppConnection>('/communications/whatsapp/connection'),
+  connectWhatsApp: () => api.post<WhatsAppConnection>('/communications/whatsapp/connect', {}),
+  disconnectWhatsApp: () => api.post<WhatsAppConnection>('/communications/whatsapp/disconnect', {}),
+  sendWhatsAppTest: (to: string) =>
+    api.post<{ success: boolean; error?: string }>('/communications/whatsapp/test', { to }),
   sendWhatsApp: (data: { to: string; message: string; templateId?: string }) =>
     api.post<any>('/communications/whatsapp', data),
   sendAnnouncement: (data: { title?: string; message: string; studentIds?: string[] }) =>

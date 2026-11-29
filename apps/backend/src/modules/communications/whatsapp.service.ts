@@ -1,7 +1,37 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common'
+import type { WhatsAppCampusConfig } from '@prisma/client'
+import { evaluateSchoolAccess } from '../../common/policies/school-access.policy'
 import { PrismaService } from '../../prisma/prisma.service'
+import { WhatsAppGatewayClient, WhatsAppGatewayError, type GatewaySessionStatus } from './whatsapp-gateway.client'
+import { WhatsAppGatewayEventsService } from './whatsapp-gateway-events.service'
 
 type TriggerType = 'ABSENT' | 'FEE_DEFAULTER' | 'ANNOUNCEMENT'
+
+/** One outgoing WhatsApp message, before it is sent through Meta or the QR gateway. */
+export interface OutgoingWhatsApp {
+  to: string
+  message: string
+  templateId?: string
+}
+
+export type WhatsAppConnectionStatus = 'NOT_CONNECTED' | GatewaySessionStatus
+
+/** What the Communications page shows about a campus's WhatsApp link. */
+export interface WhatsAppConnectionView {
+  /** False when the gateway env vars are missing on this server. */
+  available: boolean
+  mode: 'QR_GATEWAY' | 'META'
+  status: WhatsAppConnectionStatus
+  phoneNumber: string | null
+  pushName: string | null
+  connectedAt: string | null
+  lastReason: string | null
+  messagesToday: number | null
+  qr: string | null
+  qrExpiresAt: string | null
+  /** False when the gateway could not be reached just now (status comes from the last known state). */
+  gatewayReachable: boolean
+}
 
 interface PhoneValidationResult {
   isValid: boolean
@@ -44,7 +74,11 @@ const DEFAULT_META_TIMEOUT_MS = Number(process.env.WHATSAPP_REQUEST_TIMEOUT_MS |
 export class WhatsappService {
   private readonly logger = new Logger(WhatsappService.name)
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly gateway: WhatsAppGatewayClient,
+    private readonly gatewayEvents: WhatsAppGatewayEventsService,
+  ) {}
 
   private validatePakistaniPhone(phone?: string | null): PhoneValidationResult {
     if (!phone || !phone.trim()) {
@@ -287,12 +321,19 @@ export class WhatsappService {
     }
   }
 
-  async getCampusConfig(schoolId: string, campusId?: string) {
+  async getCampusConfig(schoolId: string, campusId?: string): Promise<WhatsAppCampusConfig | null> {
     if (!campusId) return null
-    const prismaAny = this.prisma as any
-    return prismaAny.whatsAppCampusConfig.findFirst({
+    return this.prisma.whatsAppCampusConfig.findFirst({
       where: { schoolId, campusId },
     })
+  }
+
+  /** Config as sent to the browser: never includes the Meta access token. */
+  async getCampusConfigForClient(schoolId: string, campusId?: string) {
+    const config = await this.getCampusConfig(schoolId, campusId)
+    if (!config) return null
+    const { accessToken, ...rest } = config
+    return { ...rest, accessToken: '', hasAccessToken: Boolean(accessToken) }
   }
 
   async upsertCampusConfig(
@@ -331,7 +372,8 @@ export class WhatsappService {
         phoneNumberId: dto.phoneNumberId,
         whatsappNumber: normalizedConfigNumber?.normalizedPhone || dto.whatsappNumber,
         displayName: dto.displayName,
-        accessToken: dto.accessToken,
+        // The token is never sent to the browser, so a blank value means "keep the saved one".
+        accessToken: dto.accessToken?.trim() ? dto.accessToken : undefined,
         webhookVerifyToken: dto.webhookVerifyToken,
         isVerified: dto.isVerified,
         isActive: dto.isActive,
@@ -427,6 +469,26 @@ export class WhatsappService {
     }
 
     const config = await this.getCampusConfig(schoolId, campusId)
+    if (this.isQrMode(config)) {
+      if (!normalizedMessage) throw new BadRequestException('Message is required')
+      const result = await this.sendViaGateway(
+        schoolId,
+        campusId,
+        config,
+        [{ to: dto.to, message: normalizedMessage }],
+        senderId,
+      )
+      if (result.notLinked) {
+        throw new BadRequestException(
+          'WhatsApp is not connected for this campus. Connect it from Communications → Settings.',
+        )
+      }
+      const [outcome] = result.outcomes
+      return outcome?.queued
+        ? { success: true, logId: outcome.logId }
+        : { success: false, logId: outcome?.logId, error: outcome?.error ?? 'Failed to queue WhatsApp' }
+    }
+
     if (!config || !config.isActive || !config.isVerified || !config.phoneNumberId) {
       throw new BadRequestException('WhatsApp is not configured/active for this campus')
     }
@@ -554,6 +616,259 @@ export class WhatsappService {
     }
   }
 
+  // ─── QR gateway ──────────────────────────────────────────────────────────
+
+  /** QR gateway is the default: campuses without a config, or switched to it, use it. */
+  isQrMode(config: WhatsAppCampusConfig | null): boolean {
+    return !config || config.providerMode === 'QR_GATEWAY'
+  }
+
+  /**
+   * Sends several messages for one campus through whichever provider the campus uses.
+   * QR gateway: logs are written as PENDING_MSG and handed to the gateway in one bulk
+   * call; delivery updates arrive later by webhook. Meta: the original one-by-one loop.
+   * `sent` = accepted for delivery, `skipped` = not sent (invalid number, not connected, ...).
+   */
+  async sendMany(
+    schoolId: string,
+    campusId: string,
+    items: OutgoingWhatsApp[],
+    senderId?: string,
+  ): Promise<{ sent: number; skipped: number }> {
+    if (items.length === 0) return { sent: 0, skipped: 0 }
+    const config = await this.getCampusConfig(schoolId, campusId)
+
+    if (!this.isQrMode(config)) {
+      let sent = 0
+      let skipped = 0
+      for (const item of items) {
+        const result = await this.send(schoolId, item, senderId, campusId)
+        if (result.success) sent++
+        else skipped++
+      }
+      return { sent, skipped }
+    }
+
+    const result = await this.sendViaGateway(schoolId, campusId, config, items, senderId)
+    const sent = result.outcomes.filter((outcome) => outcome.queued).length
+    return { sent, skipped: items.length - sent }
+  }
+
+  private async sendViaGateway(
+    schoolId: string,
+    campusId: string,
+    config: WhatsAppCampusConfig | null,
+    items: OutgoingWhatsApp[],
+    senderId?: string,
+  ): Promise<{ notLinked: boolean; outcomes: Array<{ logId?: string; queued: boolean; error?: string }> }> {
+    // Never linked (or switched off): nothing to send through, and nothing worth logging.
+    if (!config || !config.isActive || !config.gatewayStatus) {
+      return { notLinked: true, outcomes: items.map(() => ({ queued: false, error: 'whatsapp_not_connected' })) }
+    }
+
+    const school = await this.prisma.school.findFirst({
+      where: { id: schoolId },
+      select: { name: true, isActive: true, subscriptionExpiresAt: true },
+    })
+    const access = evaluateSchoolAccess({ schoolId, ...school })
+    const connected = config.gatewayStatus === 'CONNECTED'
+
+    // Write every log first so each message has an id to use as the gateway's clientRef.
+    const logs: Array<{ id: string; to: string | null; text: string; error: string | null }> = []
+    for (const item of items) {
+      const text = (item.message || '').trim()
+      const phone = this.validatePakistaniPhone(item.to)
+      const error = !access.allowed
+        ? 'school_inactive'
+        : !phone.isValid
+          ? phone.reason || 'invalid_number'
+          : !text
+            ? 'empty_message'
+            : !connected
+              ? 'whatsapp_not_connected'
+              : null
+      const log = await this.prisma.communicationLog.create({
+        data: {
+          channel: 'WHATSAPP',
+          recipient: phone.normalizedPhone || item.to || '',
+          message: text,
+          status: error ? 'FAILED' : 'PENDING_MSG',
+          schoolId,
+          senderId,
+          campusId,
+          metadata: { provider: 'qr_gateway', ...(error ? { error } : {}) },
+        },
+      })
+      logs.push({ id: log.id, to: phone.normalizedPhone, text, error })
+    }
+
+    const pending = logs.filter((log) => !log.error)
+    if (pending.length > 0) {
+      try {
+        const results = await this.gateway.sendBulk(
+          campusId,
+          pending.map((log) => ({ to: log.to as string, text: log.text, clientRef: log.id })),
+        )
+        for (const result of results) {
+          if (result.status !== 'FAILED' || !result.clientRef) continue
+          const log = logs.find((entry) => entry.id === result.clientRef)
+          if (log) log.error = result.error || 'send_failed'
+        }
+      } catch (error) {
+        const code =
+          error instanceof WhatsAppGatewayError && error.code === 'session_not_connected'
+            ? 'whatsapp_not_connected'
+            : 'gateway_unavailable'
+        this.logger.warn(`WhatsApp gateway rejected ${pending.length} message(s) for campus ${campusId}: ${code}`)
+        for (const log of pending) log.error = code
+        if (code === 'whatsapp_not_connected') {
+          await this.prisma.whatsAppCampusConfig.update({
+            where: { campusId },
+            data: { gatewayStatus: 'DISCONNECTED' },
+          })
+        }
+      }
+
+      const failedNow = pending.filter((log) => log.error)
+      for (const log of failedNow) {
+        await this.prisma.communicationLog.update({
+          where: { id: log.id },
+          data: { status: 'FAILED', metadata: { provider: 'qr_gateway', error: log.error } },
+        })
+      }
+      const queued = pending.length - failedNow.length
+      if (queued > 0) {
+        await this.prisma.whatsAppCampusConfig.update({
+          where: { campusId },
+          data: { messagesSentThisMonth: { increment: queued } },
+        })
+      }
+    }
+
+    return {
+      notLinked: false,
+      outcomes: logs.map((log) => ({ logId: log.id, queued: !log.error, error: log.error ?? undefined })),
+    }
+  }
+
+  /** Current WhatsApp link for a campus, including a fresh QR while one is being shown. */
+  async getConnection(schoolId: string, campusId: string): Promise<WhatsAppConnectionView> {
+    void this.gatewayEvents.syncEvents()
+    const config = await this.getCampusConfig(schoolId, campusId)
+    const view: WhatsAppConnectionView = {
+      available: this.gateway.isConfigured(),
+      mode: this.isQrMode(config) ? 'QR_GATEWAY' : 'META',
+      status: (config?.gatewayStatus as WhatsAppConnectionStatus) || 'NOT_CONNECTED',
+      phoneNumber: config?.gatewayPhoneNumber ?? null,
+      pushName: config?.gatewayPushName ?? null,
+      connectedAt: config?.gatewayConnectedAt?.toISOString() ?? null,
+      lastReason: config?.gatewayLastReason ?? null,
+      messagesToday: null,
+      qr: null,
+      qrExpiresAt: null,
+      gatewayReachable: true,
+    }
+    if (!view.available || view.mode !== 'QR_GATEWAY' || view.status === 'NOT_CONNECTED' || !config?.isActive) {
+      return view
+    }
+
+    try {
+      const session = await this.gateway.getSession(campusId)
+      if (!session) {
+        view.status = 'DISCONNECTED'
+        view.lastReason = 'session_missing'
+      } else {
+        view.status = session.status
+        view.phoneNumber = session.phoneNumber ?? view.phoneNumber
+        view.pushName = session.pushName ?? view.pushName
+        view.lastReason = session.lastDisconnectReason ?? (session.status === 'CONNECTED' ? null : view.lastReason)
+        view.messagesToday = session.dailySentCount
+        if (session.status === 'QR_PENDING') {
+          const qr = await this.gateway.getQr(campusId)
+          view.qr = qr.qr
+          view.qrExpiresAt = qr.expiresAt
+        }
+      }
+      if (view.status !== config.gatewayStatus || view.phoneNumber !== config.gatewayPhoneNumber) {
+        await this.prisma.whatsAppCampusConfig.update({
+          where: { campusId },
+          data: {
+            gatewayStatus: view.status,
+            gatewayPhoneNumber: view.phoneNumber,
+            gatewayPushName: view.pushName,
+            gatewayLastReason: view.lastReason,
+            ...(view.status === 'CONNECTED' && config.gatewayStatus !== 'CONNECTED'
+              ? { gatewayConnectedAt: new Date() }
+              : {}),
+          },
+        })
+        if (view.status === 'CONNECTED' && config.gatewayStatus !== 'CONNECTED') {
+          view.connectedAt = new Date().toISOString()
+        }
+      }
+    } catch (error) {
+      this.logger.warn(`Could not reach WhatsApp gateway for campus ${campusId}: ${(error as Error).message}`)
+      view.gatewayReachable = false
+    }
+    return view
+  }
+
+  /** Starts linking: the gateway begins showing a QR for this campus. */
+  async connectCampus(schoolId: string, campusId: string): Promise<WhatsAppConnectionView> {
+    if (!this.gateway.isConfigured()) {
+      throw new BadRequestException('WhatsApp QR connection is not set up on this server yet.')
+    }
+    await this.prisma.whatsAppCampusConfig.upsert({
+      where: { campusId },
+      create: {
+        schoolId,
+        campusId,
+        providerMode: 'QR_GATEWAY',
+        isActive: true,
+        gatewayStatus: 'STARTING',
+        lastResetDate: new Date(),
+      },
+      update: { providerMode: 'QR_GATEWAY', isActive: true, gatewayStatus: 'STARTING', gatewayLastReason: null },
+    })
+    try {
+      await this.gateway.startSession(campusId)
+    } catch (error) {
+      throw new BadRequestException(`Could not start WhatsApp linking: ${(error as Error).message}`)
+    }
+    return this.getConnection(schoolId, campusId)
+  }
+
+  /** Unlinks the campus's WhatsApp. Parents stop receiving messages until it is connected again. */
+  async disconnectCampus(schoolId: string, campusId: string): Promise<WhatsAppConnectionView> {
+    const config = await this.getCampusConfig(schoolId, campusId)
+    if (!config) return this.getConnection(schoolId, campusId)
+    // Mark first so the gateway's own events can't trigger a "phone unlinked" alert.
+    await this.prisma.whatsAppCampusConfig.update({
+      where: { campusId },
+      data: { gatewayStatus: 'LOGGED_OUT', isActive: false, gatewayLastReason: 'disconnected_by_admin' },
+    })
+    try {
+      await this.gateway.logout(campusId)
+    } catch (error) {
+      if (!(error instanceof WhatsAppGatewayError && error.status === 404)) {
+        this.logger.warn(`Gateway logout failed for campus ${campusId}: ${(error as Error).message}`)
+      }
+    }
+    return this.getConnection(schoolId, campusId)
+  }
+
+  /** Sends a short test message from the campus's linked WhatsApp. */
+  async sendTestMessage(schoolId: string, campusId: string, to: string, senderId?: string) {
+    const { schoolName, campusName } = await this.getSchoolCampusContext(schoolId, campusId)
+    const where = [campusName, schoolName].filter(Boolean).join(', ')
+    return this.send(
+      schoolId,
+      { to, message: `Test message from ${where || 'your school'}: WhatsApp is connected and working.` },
+      senderId,
+      campusId,
+    )
+  }
+
   async sendAnnouncementToCampus(
     schoolId: string,
     campusId: string,
@@ -594,8 +909,7 @@ export class WhatsappService {
       },
     })
 
-    let sent = 0
-    let skipped = 0
+    const items: OutgoingWhatsApp[] = []
     for (const student of students) {
       const classWithSection = [student.class?.name, student.section?.name]
         .filter((value) => !!value)
@@ -626,19 +940,13 @@ export class WhatsappService {
         { label: 'School', value: schoolName || 'School not set' },
       ])
 
-      const result = await this.send(
-        schoolId,
-        {
-          to: student.phone || '',
-          templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.ANNOUNCEMENT,
-          message: safeMessage,
-        },
-        senderId,
-        campusId,
-      )
-      if (result.success) sent++
-      else skipped++
+      items.push({
+        to: student.phone || '',
+        templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.ANNOUNCEMENT,
+        message: safeMessage,
+      })
     }
+    const { sent, skipped } = await this.sendMany(schoolId, campusId, items, senderId)
     return { success: true, sent, skipped }
   }
 
@@ -680,6 +988,7 @@ export class WhatsappService {
       },
     })
 
+    const items: OutgoingWhatsApp[] = []
     for (const student of students) {
       const classWithSection = [student.class?.name, student.section?.name]
         .filter((value) => !!value)
@@ -708,17 +1017,13 @@ export class WhatsappService {
         { label: 'School', value: schoolName || 'School not set' },
       ])
 
-      await this.send(
-        schoolId,
-        {
-          to: student.phone || '',
-          templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.ABSENT,
-          message: safeMessage,
-        },
-        undefined,
-        campusId,
-      )
+      items.push({
+        to: student.phone || '',
+        templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.ABSENT,
+        message: safeMessage,
+      })
     }
+    await this.sendMany(schoolId, campusId, items)
   }
 
   async processFeeDefaulterTriggers(schoolId: string) {
@@ -768,6 +1073,7 @@ export class WhatsappService {
         },
       })
 
+      const items: OutgoingWhatsApp[] = []
       for (const invoice of overdueInvoices) {
         const outstanding = (invoice.totalAmount || 0) - (invoice.paidAmount || 0)
         const overdueDays = Math.max(
@@ -805,17 +1111,13 @@ export class WhatsappService {
           { label: 'School', value: schoolName || 'School not set' },
         ])
 
-        await this.send(
-          schoolId,
-          {
-            to: invoice.student.phone || '',
-            templateId: rule.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.FEE_DEFAULTER,
-            message: safeMessage,
-          },
-          undefined,
-          rule.campusId,
-        )
+        items.push({
+          to: invoice.student.phone || '',
+          templateId: rule.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.FEE_DEFAULTER,
+          message: safeMessage,
+        })
       }
+      await this.sendMany(schoolId, rule.campusId, items)
     }
   }
 
@@ -911,8 +1213,7 @@ export class WhatsappService {
     const { schoolName, campusName } = await this.getSchoolCampusContext(schoolId, campusId)
     const messagePattern = this.readTriggerMessagePattern(trigger, 'ABSENT')
 
-    let sent = 0
-    let skipped = 0
+    const items: OutgoingWhatsApp[] = []
     for (const student of selected) {
       const classWithSection = [student.className, student.sectionName]
         .filter((value) => !!value)
@@ -941,19 +1242,13 @@ export class WhatsappService {
         { label: 'School', value: schoolName || 'School not set' },
       ])
 
-      const result = await this.send(
-        schoolId,
-        {
-          to: student.studentPhone || '',
-          templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.ABSENT,
-          message: safeMessage,
-        },
-        senderId,
-        campusId,
-      )
-      if (result.success) sent++
-      else skipped++
+      items.push({
+        to: student.studentPhone || '',
+        templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.ABSENT,
+        message: safeMessage,
+      })
     }
+    const { sent, skipped } = await this.sendMany(schoolId, campusId, items, senderId)
     return { success: true, sent, skipped, totalCandidates: candidates.length }
   }
 
@@ -1061,8 +1356,7 @@ export class WhatsappService {
     const { schoolName, campusName } = await this.getSchoolCampusContext(schoolId, campusId)
     const messagePattern = this.readTriggerMessagePattern(trigger, 'FEE_DEFAULTER')
 
-    let sent = 0
-    let skipped = 0
+    const items: OutgoingWhatsApp[] = []
     for (const student of selected) {
       const fallbackMessage = `Fee reminder for ${student.fullName}: PKR ${student.outstandingAmount} is overdue by ${student.maxOverdueDays} day(s).`
       const classWithSection = [student.className, student.sectionName]
@@ -1093,20 +1387,14 @@ export class WhatsappService {
         { label: 'School', value: schoolName || 'School not set' },
       ])
 
-      const result = await this.send(
-        schoolId,
-        {
-          to: student.studentPhone || '',
-          templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.FEE_DEFAULTER,
-          message: safeMessage,
-        },
-        senderId,
-        campusId,
-      )
-      if (result.success) sent++
-      else skipped++
+      items.push({
+        to: student.studentPhone || '',
+        templateId: trigger?.templateName || DEFAULT_TEMPLATE_BY_TRIGGER.FEE_DEFAULTER,
+        message: safeMessage,
+      })
     }
 
+    const { sent, skipped } = await this.sendMany(schoolId, campusId, items, senderId)
     return { success: true, sent, skipped, totalCandidates: candidates.length }
   }
 }

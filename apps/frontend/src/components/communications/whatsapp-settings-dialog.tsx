@@ -26,6 +26,8 @@ export interface WhatsAppSettingsFormValue {
   webhookVerifyToken: string
   isVerified: boolean
   isActive: boolean
+  /** Set by the server when a token is saved (the token itself is never returned). */
+  hasAccessToken?: boolean
 }
 
 interface WhatsAppSettingsDialogProps {

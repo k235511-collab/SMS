@@ -59,6 +59,8 @@ async function bootstrap() {
   const logger = new Logger('Bootstrap')
   const app = await NestFactory.create(AppModule, {
     logger: ['error', 'warn', 'log', 'debug', 'verbose'],
+    // Keeps req.rawBody so the WhatsApp gateway webhook can verify its HMAC signature.
+    rawBody: true,
   })
   const configService = app.get(ConfigService)
 

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common'
+import { Injectable, Logger, NotFoundException, ForbiddenException } from '@nestjs/common'
 import { PrismaService } from '../../prisma/prisma.service'
 import { PaginatedResult } from '../../common/dto'
 import { TeacherScopeService } from '../teachers/teacher-scope.service'
@@ -7,6 +7,8 @@ import { WhatsappService } from '../communications/whatsapp.service'
 
 @Injectable()
 export class AttendanceService {
+  private readonly logger = new Logger(AttendanceService.name)
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly teacherScopeService: TeacherScopeService,
@@ -108,7 +110,12 @@ export class AttendanceService {
       }),
     )
 
-    await this.whatsappService.processAbsentTriggers(schoolId, campusId, dto.records as any, dto.date)
+    // Attendance is already saved; a WhatsApp problem must never turn this into an error.
+    try {
+      await this.whatsappService.processAbsentTriggers(schoolId, campusId, dto.records as any, dto.date)
+    } catch (error) {
+      this.logger.warn(`Absent WhatsApp alerts failed for campus ${campusId}: ${(error as Error)?.message}`)
+    }
 
     return { marked: results.length, date: dto.date }
   }

@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { MessageSquare, Clock, Settings } from 'lucide-react'
+import { AlertTriangle, MessageSquare, Clock, RefreshCw, Settings } from 'lucide-react'
 import { ProtectedRoute } from '@/components/auth'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -9,7 +9,13 @@ import { Card, CardBody } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   COMMUNICATIONS_COPY,
+  CONNECTION_STATUS_UI,
   DEFAULT_TRIGGERS,
+  LOG_STATUS_UI,
+  WhatsAppConnectPanel,
+  describeConnectionReason,
+  describeMessageError,
+  formatWhatsAppNumber,
   RecipientItem,
   RecipientSelectionTable,
   SendConfirmationDialog,
@@ -23,7 +29,7 @@ import {
 } from '@/components/communications'
 import { useAuth } from '@/context/auth-context'
 import { useSession } from '@/context/session-context'
-import { communicationsService } from '@/services/communications.service'
+import { communicationsService, type WhatsAppConnection } from '@/services/communications.service'
 
 interface LogEntry {
   id: string
@@ -33,6 +39,7 @@ interface LogEntry {
   message: string
   status: string
   sentAt: string
+  metadata?: Record<string, unknown> | null
 }
 
 const initialConfig: WhatsAppSettingsFormValue = {
@@ -69,7 +76,8 @@ function getMissingWhatsAppSettings(config: WhatsAppSettingsFormValue): string[]
   if (!config.displayName.trim()) missing.push('Sender name')
   if (!config.whatsappNumber.trim()) missing.push('Sender WhatsApp number')
   if (!config.phoneNumberId.trim()) missing.push('Phone number ID')
-  if (!config.accessToken.trim()) missing.push('Access token')
+  // The saved token is never sent back to the browser; hasAccessToken says one exists.
+  if (!config.accessToken.trim() && !config.hasAccessToken) missing.push('Access token')
   if (!config.isVerified) missing.push('Verified status')
   if (!config.isActive) missing.push('Active status')
 
@@ -104,6 +112,8 @@ export default function CommunicationsPage() {
   const [settingsErrorOpen, setSettingsErrorOpen] = useState(false)
 
   const [config, setConfig] = useState<WhatsAppSettingsFormValue>(initialConfig)
+  const [connection, setConnection] = useState<WhatsAppConnection | null>(null)
+  const [connectOpen, setConnectOpen] = useState(false)
   const [triggers, setTriggers] = useState<Record<TriggerKey, TriggerConfig>>(
     cloneDefaultTriggers,
   )
@@ -130,7 +140,26 @@ export default function CommunicationsPage() {
     [selectedRecipients],
   )
 
-  const missingSettingsForSend = useMemo(() => getMissingWhatsAppSettings(config), [config])
+  // QR linking is the default; the Meta form only applies to campuses already set up for it.
+  const isQrMode = !connection || connection.mode === 'QR_GATEWAY'
+  const connectionStatus = connection?.status ?? 'NOT_CONNECTED'
+  const connectionNeedsAttention =
+    isQrMode && (connectionStatus === 'DISCONNECTED' || connectionStatus === 'LOGGED_OUT')
+
+  const missingSettingsForSend = useMemo(() => {
+    if (!isQrMode) return getMissingWhatsAppSettings(config)
+    return connectionStatus === 'CONNECTED' ? [] : ['Connected WhatsApp number (scan the QR code in settings)']
+  }, [config, connectionStatus, isQrMode])
+
+  const openSettings = useCallback(() => {
+    if (isQrMode) setConnectOpen(true)
+    else setSettingsOpen(true)
+  }, [isQrMode])
+
+  const fetchConnection = useCallback(async () => {
+    const response = await communicationsService.getWhatsAppConnection()
+    setConnection(response.success && response.data ? response.data : null)
+  }, [selectedCampus])
 
   const fetchLogs = useCallback(async () => {
     setLoadingLogs(true)
@@ -148,9 +177,12 @@ export default function CommunicationsPage() {
       communicationsService.getWhatsAppTriggers(),
     ])
 
-    if (configResponse.success && configResponse.data) {
-      setConfig((prev) => ({ ...prev, ...configResponse.data }))
-    }
+    // Start from blank values so switching campus never shows the previous campus's settings.
+    setConfig(
+      configResponse.success && configResponse.data
+        ? { ...initialConfig, ...configResponse.data }
+        : initialConfig,
+    )
 
     if (triggerResponse.success && Array.isArray(triggerResponse.data)) {
       const next = cloneDefaultTriggers()
@@ -180,7 +212,7 @@ export default function CommunicationsPage() {
       }
       setTriggers(next)
     }
-  }, [])
+  }, [selectedCampus])
 
   const fetchRecipients = useCallback(async () => {
     setLoadingRecipients(true)
@@ -398,7 +430,8 @@ export default function CommunicationsPage() {
   useEffect(() => {
     fetchLogs()
     fetchSetup()
-  }, [fetchLogs, fetchSetup])
+    fetchConnection()
+  }, [fetchLogs, fetchSetup, fetchConnection])
 
   useEffect(() => {
     fetchRecipients()
@@ -449,26 +482,72 @@ export default function CommunicationsPage() {
                 <p className="font-semibold">{COMMUNICATIONS_COPY.setupTitle}</p>
               </div>
               <div className="flex items-center gap-2">
-                <Badge variant={config.isActive ? 'success' : 'secondary'}>
-                  {config.isActive ? COMMUNICATIONS_COPY.statusActive : COMMUNICATIONS_COPY.statusInactive}
-                </Badge>
-                <Button size="icon" variant="primary" onClick={() => setSettingsOpen(true)}>
+                {isQrMode ? (
+                  <Badge variant={CONNECTION_STATUS_UI[connectionStatus].variant}>
+                    {CONNECTION_STATUS_UI[connectionStatus].label}
+                  </Badge>
+                ) : (
+                  <Badge variant={config.isActive ? 'success' : 'secondary'}>
+                    {config.isActive ? COMMUNICATIONS_COPY.statusActive : COMMUNICATIONS_COPY.statusInactive}
+                  </Badge>
+                )}
+                <Button size="icon" variant="primary" onClick={openSettings}>
                   <Settings className="h-4 w-4" />
                   <span className="sr-only">Open WhatsApp settings</span>
                 </Button>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-2 text-sm md:grid-cols-2">
-              <div className="rounded-md border border-primary-100/70 bg-background p-3">
-                <p className="text-xs text-muted-foreground">Display name</p>
-                <p className="font-medium">{config.displayName || 'Not set'}</p>
+            {isQrMode ? (
+              connectionStatus === 'NOT_CONNECTED' ? (
+                <div className="flex flex-col gap-3 rounded-md border border-primary-100/70 bg-background p-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-muted-foreground">
+                    Link this campus&apos;s WhatsApp by scanning a QR code. Parents then get messages from that number.
+                  </p>
+                  <Button size="sm" onClick={() => setConnectOpen(true)}>
+                    Connect WhatsApp
+                  </Button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 text-sm md:grid-cols-2">
+                  <div className="rounded-md border border-primary-100/70 bg-background p-3">
+                    <p className="text-xs text-muted-foreground">Linked number</p>
+                    <p className="font-medium">{formatWhatsAppNumber(connection?.phoneNumber) || 'Not linked yet'}</p>
+                  </div>
+                  <div className="rounded-md border border-primary-100/70 bg-background p-3">
+                    <p className="text-xs text-muted-foreground">WhatsApp name</p>
+                    <p className="font-medium">{connection?.pushName || '—'}</p>
+                  </div>
+                </div>
+              )
+            ) : (
+              <div className="grid grid-cols-1 gap-2 text-sm md:grid-cols-2">
+                <div className="rounded-md border border-primary-100/70 bg-background p-3">
+                  <p className="text-xs text-muted-foreground">Display name</p>
+                  <p className="font-medium">{config.displayName || 'Not set'}</p>
+                </div>
+                <div className="rounded-md border border-primary-100/70 bg-background p-3">
+                  <p className="text-xs text-muted-foreground">WhatsApp number</p>
+                  <p className="font-medium">{config.whatsappNumber || 'Not set'}</p>
+                </div>
               </div>
-              <div className="rounded-md border border-primary-100/70 bg-background p-3">
-                <p className="text-xs text-muted-foreground">WhatsApp number</p>
-                <p className="font-medium">{config.whatsappNumber || 'Not set'}</p>
+            )}
+
+            {connectionNeedsAttention ? (
+              <div className="flex flex-col gap-3 rounded-md border border-danger-500/30 bg-danger-50 p-3 text-sm text-danger-700 sm:flex-row sm:items-center sm:justify-between">
+                <p className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    {describeConnectionReason(connection?.lastReason) ??
+                      'WhatsApp is not connected.'}{' '}
+                    Parents are not receiving messages from this campus.
+                  </span>
+                </p>
+                <Button size="sm" variant="danger" onClick={() => setConnectOpen(true)}>
+                  Reconnect
+                </Button>
               </div>
-            </div>
+            ) : null}
           </CardBody>
         </Card>
 
@@ -543,10 +622,16 @@ export default function CommunicationsPage() {
 
         {activeMainTab === 'recent' ? (
         <div className="space-y-2">
-          <h3 className="flex items-center gap-2 text-lg font-semibold">
-            <Clock className="h-5 w-5" />
-            {COMMUNICATIONS_COPY.logsTitle}
-          </h3>
+          <div className="flex items-center justify-between">
+            <h3 className="flex items-center gap-2 text-lg font-semibold">
+              <Clock className="h-5 w-5" />
+              {COMMUNICATIONS_COPY.logsTitle}
+            </h3>
+            <Button size="sm" variant="outline" onClick={fetchLogs} disabled={loadingLogs}>
+              <RefreshCw className={`mr-2 h-4 w-4 ${loadingLogs ? 'animate-spin' : ''}`} />
+              Refresh
+            </Button>
+          </div>
           {loadingLogs ? (
             <p className="py-8 text-center text-sm text-muted-foreground">Loading...</p>
           ) : logs.length === 0 ? (
@@ -556,39 +641,34 @@ export default function CommunicationsPage() {
               </CardBody>
             </Card>
           ) : (
-            logs.map((log) => (
-              <Card key={log.id} className="border-primary-100/70">
-                <CardBody className="flex items-center justify-between py-3">
-                  <div className="flex items-center gap-3">
-                    <div className="rounded-lg bg-primary-100 p-2 text-primary-700">
-                      <MessageSquare className="h-4 w-4" />
+            logs.map((log) => {
+              const statusUi = LOG_STATUS_UI[log.status] ?? { label: log.status, variant: 'secondary' as const }
+              const failure = log.status === 'FAILED' ? describeMessageError(log.metadata?.error) : null
+              return (
+                <Card key={log.id} className="border-primary-100/70">
+                  <CardBody className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="rounded-lg bg-primary-100 p-2 text-primary-700">
+                        <MessageSquare className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium">{formatWhatsAppNumber(log.recipient) || log.recipient}</p>
+                        <p className="max-w-[360px] truncate text-xs text-muted-foreground">
+                          {log.subject || log.message}
+                        </p>
+                        {failure ? <p className="text-xs text-danger-700">{failure}</p> : null}
+                      </div>
                     </div>
-                    <div>
-                      <p className="text-sm font-medium">{log.recipient}</p>
-                      <p className="max-w-[360px] truncate text-xs text-muted-foreground">
-                        {log.subject || log.message}
-                      </p>
+                    <div className="flex items-center gap-2">
+                      <Badge variant={statusUi.variant}>{statusUi.label}</Badge>
+                      <span className="text-xs text-muted-foreground">
+                        {new Date(log.sentAt).toLocaleString()}
+                      </span>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Badge
-                      variant={
-                        log.status === 'SENT'
-                          ? 'success'
-                          : log.status === 'FAILED'
-                            ? 'destructive'
-                            : 'secondary'
-                      }
-                    >
-                      {log.status}
-                    </Badge>
-                    <span className="text-xs text-muted-foreground">
-                      {new Date(log.sentAt).toLocaleString()}
-                    </span>
-                  </div>
-                </CardBody>
-              </Card>
-            ))
+                  </CardBody>
+                </Card>
+              )
+            })
           )}
         </div>
         ) : null}
@@ -617,8 +697,15 @@ export default function CommunicationsPage() {
           missingFields={missingSettingsForSend}
           onOpenSettings={() => {
             setSettingsErrorOpen(false)
-            setSettingsOpen(true)
+            openSettings()
           }}
+        />
+
+        <WhatsAppConnectPanel
+          open={connectOpen}
+          onOpenChange={setConnectOpen}
+          campusName={selectedCampus?.name}
+          onConnectionChange={setConnection}
         />
       </div>
     </ProtectedRoute>
